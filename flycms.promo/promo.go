@@ -4,6 +4,11 @@
 // Скидка — фиксированная сумма при корзине не меньше порога: «SALE1000 даёт
 // −1 000 ₽ от 10 000 ₽». Процентные и на конкретный товар — следующий шаг,
 // схема таблицы это переживёт: добавится колонка.
+//
+// Настройки плагина (страница плагина в «Плагинах»): коды только для
+// покупателей с учётной записью и почта для отчёта по кодам. Заведённые и
+// удалённые коды пишутся в журнал плагина. Нужен магазин v0.5.0 и новее:
+// RegisterSettings, Setting, Log и Mail появились там.
 package promo
 
 import (
@@ -28,13 +33,25 @@ func Init(api sdk.API) error {
 		return fmt.Errorf("таблица промокодов: %w", err)
 	}
 
+	api.RegisterSettings([]sdk.Field{
+		{Key: "members_only", Label: "Только для покупателей с учётной записью", Kind: "select",
+			Options: []string{"нет", "да"}, Hint: "«да» — гость вводит код и видит просьбу войти"},
+		{Key: "report_to", Label: "Почта для отчёта",
+			Hint: "Кому кнопка «Отправить отчёт» шлёт список кодов — ваша почта для заказов или контакт магазина"},
+	})
+
 	api.Menu("Промокоды", "/")
 	api.Handle("GET /{$}", func(w http.ResponseWriter, r *http.Request) { list(api, w, r, "") })
 	api.Handle("POST /new", func(w http.ResponseWriter, r *http.Request) { create(api, w, r) })
+	api.Handle("POST /report", func(w http.ResponseWriter, r *http.Request) { report(api, w, r) })
 	api.Handle("POST /{id}/delete", func(w http.ResponseWriter, r *http.Request) {
-		if err := api.DB().Exec(r.Context(), "delete from promo_codes where id = $1", r.PathValue("id")); err != nil {
+		rows, err := api.DB().Query(r.Context(), "delete from promo_codes where id = $1 returning code", r.PathValue("id"))
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if len(rows) > 0 {
+			api.Log("удалён промокод " + rows[0]["code"].(string))
 		}
 		http.Redirect(w, r, api.Path("/"), http.StatusSeeOther)
 	})
@@ -42,6 +59,19 @@ func Init(api sdk.API) error {
 	api.OnCart(func(ctx context.Context, c *sdk.Cart) {
 		code := strings.ToUpper(strings.TrimSpace(c.Code))
 		if code == "" {
+			return
+		}
+		// Настройка не прочиталась — скидки нет: сбой базы не должен снять
+		// ограничение, которое включил владелец.
+		members, err := api.Setting(ctx, "members_only")
+		if err != nil {
+			api.Log("промокод " + code + " не применён: " + err.Error())
+			c.Notes = append(c.Notes, "Промокод "+code+" сейчас не проверить — попробуйте позже")
+			return
+		}
+		// CustomerID только читается: 0 — гость.
+		if c.CustomerID == 0 && members == "да" {
+			c.Notes = append(c.Notes, "Промокод "+code+" действует для покупателей с учётной записью — войдите")
 			return
 		}
 		rows, err := api.DB().Query(ctx,
@@ -73,6 +103,39 @@ func create(api sdk.API, w http.ResponseWriter, r *http.Request) {
 		"insert into promo_codes (code, discount, min_total) values ($1, $2, $3)", code, discount, minTotal)
 	if err != nil {
 		list(api, w, r, "Не сохранилось: код уже есть или база отказала")
+		return
+	}
+	api.Log(fmt.Sprintf("заведён промокод %s: −%s от %s", code, api.Money(discount), api.Money(minTotal)))
+	http.Redirect(w, r, api.Path("/"), http.StatusSeeOther)
+}
+
+// report шлёт список кодов письмом через почту магазина. Адрес — из
+// настроек плагина: почту владельца плагин не знает, поэтому без настройки
+// просит её заполнить.
+func report(api sdk.API, w http.ResponseWriter, r *http.Request) {
+	to, err := api.Setting(r.Context(), "report_to")
+	if err != nil {
+		list(api, w, r, "Отчёт не отправлен: "+err.Error())
+		return
+	}
+	if to == "" {
+		list(api, w, r, "Укажите «Почту для отчёта» на странице плагина в разделе «Плагины»")
+		return
+	}
+	rows, err := api.DB().Query(r.Context(), "select code, discount, min_total from promo_codes where active order by code")
+	if err != nil {
+		list(api, w, r, err.Error())
+		return
+	}
+	var b strings.Builder
+	b.WriteString("<p>Действующие промокоды:</p><ul>")
+	for _, m := range rows {
+		b.WriteString("<li>" + template.HTMLEscapeString(m["code"].(string)) + ": −" + api.Money(m["discount"].(int64)) +
+			" от " + api.Money(m["min_total"].(int64)) + "</li>")
+	}
+	b.WriteString("</ul>")
+	if err := api.Mail(r.Context(), to, fmt.Sprintf("Промокоды: %d действующих", len(rows)), b.String()); err != nil {
+		list(api, w, r, "Отчёт не отправлен: "+err.Error())
 		return
 	}
 	http.Redirect(w, r, api.Path("/"), http.StatusSeeOther)
@@ -120,7 +183,7 @@ func list(api sdk.API, w http.ResponseWriter, r *http.Request, errMsg string) {
 	var b strings.Builder
 	err = page.Execute(&b, map[string]any{
 		"Rows": out, "Error": errMsg,
-		"New": api.Path("/new"), "Base": api.Path("/"),
+		"New": api.Path("/new"), "Base": api.Path("/"), "Report": api.Path("/report"),
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -145,6 +208,10 @@ var page = template.Must(template.New("promo").Parse(`
         <button type="submit" class="btn">Добавить</button>
     </form>
 </div>
+
+<form method="post" action="{{.Report}}" class="mt-5">
+    <button type="submit" class="btn-ghost">Отправить отчёт</button>
+</form>
 
 <div class="card mt-5 overflow-x-auto">
     <table class="data-table">
