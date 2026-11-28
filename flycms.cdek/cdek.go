@@ -1,8 +1,9 @@
 // Плагин «СДЭК»: два способа доставки (курьер до двери и пункт выдачи)
 // и регистрация заказа в СДЭК после оплаты. Цену и срок считает API по
-// коду тарифа, в заказ их пишет ядро. Номер отправления контракт в
-// отгрузку положить не даёт — он остаётся в таблице плагина и в разделе
-// «СДЭК».
+// коду тарифа, в заказ их пишет ядро. Номер отправления плагин кладёт в
+// отгрузку заказа (api.SetShipment, магазин v0.6.0+) и держит копию в своей
+// таблице и в разделе «СДЭК». Причину отказа в доставке покупатель читает
+// на форме оформления (sdk.NewBuyerError, v0.6.0+).
 package cdek
 
 import (
@@ -27,6 +28,8 @@ const (
 var (
 	pluginName string
 	db         sdk.DB
+	// setShipment — api.SetShipment: трек-номер в отгрузку заказа.
+	setShipment func(ctx context.Context, order int64, track string) error
 
 	cityMu    sync.Mutex
 	cityCache = map[string]int{}
@@ -80,6 +83,7 @@ func validateSettings(_ context.Context, s map[string]string) error {
 func Init(api sdk.API) error {
 	pluginName = api.Name()
 	db = api.DB()
+	setShipment = api.SetShipment
 	if err := db.Exec(context.Background(), `create table if not exists cdek_orders (
 		order_id    bigint primary key,
 		uuid        text not null default '',
@@ -92,6 +96,11 @@ func Init(api sdk.API) error {
 	// Таблица первой версии была без claimed_at: колонка нужна, чтобы два
 	// процесса не создали два отправления на один заказ.
 	if err := db.Exec(context.Background(), `alter table cdek_orders add column if not exists claimed_at timestamptz`); err != nil {
+		return err
+	}
+	// Номер записан в отгрузку заказа (или записать нельзя). Пусто у заказов
+	// версии 1.0.x: следующее их событие допишет номер.
+	if err := db.Exec(context.Background(), `alter table cdek_orders add column if not exists tracked_at timestamptz`); err != nil {
 		return err
 	}
 	api.Menu("СДЭК", "/")
@@ -123,6 +132,12 @@ func quote(ctx context.Context, r *sdk.DeliveryRequest, defTariff int, point boo
 	if r.Place.ID == 0 && strings.TrimSpace(r.Place.Name) == "" && strings.TrimSpace(r.Zip) == "" {
 		return sdk.DeliveryQuote{Missing: "Укажите город"}, nil
 	}
+	// Курьеру нужен адрес: без него СДЭК заказ до двери не примет. Адрес —
+	// поле формы с ролью «Адрес»; нет такого поля — курьер недоступен, и
+	// владельцу стоит его завести (README).
+	if !point && strings.TrimSpace(r.Address) == "" {
+		return sdk.DeliveryQuote{Missing: "Введите адрес доставки: улицу, дом и квартиру"}, nil
+	}
 	from, err := cityCode(ctx, s, s["from_city"], nil)
 	if err != nil {
 		return sdk.DeliveryQuote{}, err
@@ -130,14 +145,18 @@ func quote(ctx context.Context, r *sdk.DeliveryRequest, defTariff int, point boo
 	to, err := cityCode(ctx, s, r.Place.Name, r.Place.Path)
 	if err != nil {
 		if errors.Is(err, errNoCity) {
-			return sdk.DeliveryQuote{Missing: "Этот город СДЭК не обслуживает"}, nil
+			return sdk.DeliveryQuote{}, sdk.NewBuyerError("Этот город СДЭК не обслуживает")
 		}
 		return sdk.DeliveryQuote{}, err
 	}
 	// Place.Code — код магазина (ФИАС, КЛАДР, ISO), не код города СДЭК.
 	// И расчёт, и заказ берут город одним резолвером по названию.
 	if point && strings.TrimSpace(r.PickupPoint) == "" {
-		return sdk.DeliveryQuote{Missing: pointHint(ctx, s, to)}, nil
+		hint, empty := pointHint(ctx, s, to)
+		if empty {
+			return sdk.DeliveryQuote{}, sdk.NewBuyerError("В выбранном городе нет пунктов выдачи СДЭК")
+		}
+		return sdk.DeliveryQuote{Missing: hint}, nil
 	}
 	w, l, wd, h := pack(r.Items, s)
 	body := map[string]any{
@@ -247,12 +266,14 @@ func pickCity(exact []cityHit, path []string) int {
 	return exact[0].code
 }
 
-func pointHint(ctx context.Context, s map[string]string, city int) string {
+// pointHint — подсказка покупателю: до пяти пунктов города. empty — СДЭК
+// ответил успешно, а пунктов в городе нет: выбирать нечего.
+func pointHint(ctx context.Context, s map[string]string, city int) (hint string, empty bool) {
 	const head = "Укажите код пункта выдачи СДЭК"
 	q := "/v2/deliverypoints?type=PVZ&size=5&city_code=" + strconv.Itoa(city)
 	code, v, err := call(ctx, s, http.MethodGet, q, nil, false)
 	if err != nil || code >= 400 {
-		return head
+		return head, false
 	}
 	var bits []string
 	for _, e := range list(v) {
@@ -271,9 +292,9 @@ func pointHint(ctx context.Context, s map[string]string, city int) string {
 		}
 	}
 	if len(bits) == 0 {
-		return head
+		return head, len(list(v)) == 0
 	}
-	return head + ": " + strings.Join(bits, "; ")
+	return head + ": " + strings.Join(bits, "; "), false
 }
 
 func tariff(s map[string]string, def int) int {
@@ -374,12 +395,15 @@ func onOrder(ctx context.Context, e *sdk.OrderEvent) error {
 	if d.Settings == nil {
 		return nil // способ сменили или удалили — ключей нет, повтор ничего не даст
 	}
-	uuid, number, err := load(ctx, e.Order.ID)
+	uuid, number, tracked, err := load(ctx, e.Order.ID)
 	if err != nil {
 		return err
 	}
 	if number != "" {
-		return nil
+		if tracked {
+			return nil
+		}
+		return track(ctx, e.Order.ID, number) // заказ 1.0.x или запись не удалась в прошлый раз
 	}
 	if uuid == "" && !wantCreate(e, d.Settings) {
 		return nil
@@ -412,7 +436,25 @@ func onOrder(ctx context.Context, e *sdk.OrderEvent) error {
 		// Повтор того же события спросит номер ещё раз: СДЭК присваивает его не сразу.
 		return errors.New("СДЭК принял заказ, номер ещё не присвоен")
 	}
-	return nil
+	return track(ctx, e.Order.ID, number)
+}
+
+// track кладёт номер СДЭК в отгрузку заказа — его увидят владелец, покупатель
+// в кабинете и в письмах. Временная ошибка (лицензия, право «Читать заказы»
+// выключено, база) возвращается: событие повторится, а номер у СДЭК уже
+// создан и повторный заказ не заведётся. Нет отгрузки СДЭК у заказа
+// (владелец сменил способ) — повтор не поможет: отказ пишется в «Ошибка» и
+// очередь идёт дальше.
+func track(ctx context.Context, order int64, number string) error {
+	err := setShipment(ctx, order, number)
+	switch {
+	case err == nil:
+		return db.Exec(ctx, `update cdek_orders set tracked_at = now(), error = '' where order_id = $1`, order)
+	case errors.Is(err, sdk.ErrNoShipment):
+		return db.Exec(ctx, `update cdek_orders set tracked_at = now(), error = $2 where order_id = $1`,
+			order, "Номер не записан в заказ: "+err.Error())
+	}
+	return err
 }
 
 func wantCreate(e *sdk.OrderEvent, s map[string]string) bool {
@@ -446,14 +488,15 @@ func release(ctx context.Context, order int64) {
 	_ = db.Exec(ctx, `update cdek_orders set claimed_at = null where order_id = $1`, order)
 }
 
-func load(ctx context.Context, order int64) (uuid, number string, err error) {
-	rows, err := db.Query(ctx, "select uuid, cdek_number from cdek_orders where order_id = $1", order)
+func load(ctx context.Context, order int64) (uuid, number string, tracked bool, err error) {
+	rows, err := db.Query(ctx, "select uuid, cdek_number, tracked_at is not null as tracked from cdek_orders where order_id = $1", order)
 	if err != nil || len(rows) == 0 {
-		return "", "", err
+		return "", "", false, err
 	}
 	uuid, _ = rows[0]["uuid"].(string)
 	number, _ = rows[0]["cdek_number"].(string)
-	return uuid, number, nil
+	tracked, _ = rows[0]["tracked"].(bool)
+	return uuid, number, tracked, nil
 }
 
 func save(ctx context.Context, order int64, uuid, number, msg string) error {
