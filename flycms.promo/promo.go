@@ -8,7 +8,8 @@
 // Настройки плагина (страница плагина в «Плагинах»): коды только для
 // покупателей с учётной записью и почта для отчёта по кодам. Заведённые и
 // удалённые коды пишутся в журнал плагина. Нужен магазин v0.5.0 и новее:
-// RegisterSettings, Setting, Log и Mail появились там.
+// RegisterSettings, Setting, Log и Mail появились там; инструменты для
+// ИИ-агента владельца (tools.go, RegisterTool) — v0.7.0.
 package promo
 
 import (
@@ -39,6 +40,8 @@ func Init(api sdk.API) error {
 		{Key: "report_to", Label: "Почта для отчёта",
 			Hint: "Кому кнопка «Отправить отчёт» шлёт список кодов — любой адрес (нужно право «Отправлять письма»)"},
 	})
+
+	registerTools(api)
 
 	api.Menu("Промокоды", "/")
 	api.Handle("GET /{$}", func(w http.ResponseWriter, r *http.Request) { list(api, w, r, "") })
@@ -141,7 +144,8 @@ func report(api sdk.API, w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, api.Path("/"), http.StatusSeeOther)
 }
 
-// rubles — целые рубли из формы в копейки. Пустое поле — ноль.
+// rubles — целые рубли из формы в копейки. Пустое поле — ноль; больше
+// maxRub или переполнение — false (иначе n*100 станет отрицательным).
 func rubles(s string) (int64, bool) {
 	s = strings.ReplaceAll(strings.TrimSpace(s), " ", "")
 	if s == "" {
@@ -152,7 +156,13 @@ func rubles(s string) (int64, bool) {
 		if c < '0' || c > '9' {
 			return 0, false
 		}
+		if n > maxRub/10 {
+			return 0, false
+		}
 		n = n*10 + int64(c-'0')
+		if n > maxRub {
+			return 0, false
+		}
 	}
 	return n * 100, true
 }
