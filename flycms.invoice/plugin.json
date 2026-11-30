@@ -2,5 +2,6 @@
   "name": "flycms.invoice",
   "title": "Счёт на оплату",
   "description": "Способ оплаты по счёту: покупатель скачивает счёт PDF с реквизитами магазина, НДС и суммой прописью. Без внешних сервисов; оплату по выписке отмечает владелец в заказе.",
-  "version": "1.0.0"
+  "version": "1.0.1",
+  "source": "https://github.com/orgflycms/plugins/tree/main/flycms.invoice"
 }

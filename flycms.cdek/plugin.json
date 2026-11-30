@@ -2,6 +2,7 @@
   "name": "flycms.cdek",
   "title": "СДЭК",
   "description": "Доставка СДЭК: курьер до двери и пункт выдачи. Стоимость считается по тарифу для адреса покупателя, после оплаты заказ уходит в СДЭК, номер отправления виден в разделе «СДЭК» и записывается в заказ (магазин v0.6.0 и новее).",
-  "version": "1.1.0",
-  "access": ["orders:read"]
+  "version": "1.1.1",
+  "access": ["orders:read"],
+  "source": "https://github.com/orgflycms/plugins/tree/main/flycms.cdek"
 }
